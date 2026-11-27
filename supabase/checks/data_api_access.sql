@@ -1,11 +1,11 @@
--- Read-only audit for LedgerX after migrations 001, 002 and 003.
+-- Read-only audit for LedgerX including the recoverable Trash migration.
 -- Run in the hosted project's SQL Editor as an administrator.
 -- Every row should report OK. This checks grants and RLS enablement, not
 -- policy correctness, Data API settings, or authenticated HTTP behavior.
 with expected_tables(name) as (
  values ('profiles'), ('movements'), ('categories'), ('monthly_summaries'),
  ('transactions'), ('deletions'), ('legacy_movements'), ('friendships'),
- ('loans'), ('loan_events')
+ ('loans'), ('loan_events'), ('record_trash')
 ), table_checks as (
  select 'table public.' || e.name as object,
   case
@@ -30,7 +30,9 @@ with expected_tables(name) as (
  ('public.sync_ledger(jsonb)',false),
  ('private.ledger_compact(uuid)',false),
  ('private.ledger_sweep()',false),
- ('private.account_balance(uuid,text)',false)
+ ('private.account_balance(uuid,text)',false),
+ ('private.ledger_command_v4(uuid,text,text,text,jsonb)',false),
+ ('private.ledger_snapshot_v4()',false)
 ), function_checks as (
  select 'function ' || signature as object,
   case

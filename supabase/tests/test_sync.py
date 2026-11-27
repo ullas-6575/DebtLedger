@@ -86,8 +86,19 @@ try:
     check('Repayment' in sync([record('RECEIVE_REPAYMENT', 20001, person='Rahim Office')], succeeds=False), 'over-receipt rejected')
     check('Repayment' in sync([record('PAY_REPAYMENT', 15001, person='Karim')], succeeds=False), 'overpayment rejected')
     check('Repayment' in sync([record('RECEIVE_REPAYMENT', 1, person='Unknown')], succeeds=False), 'repayment for unknown person rejected')
-    mismatch = dict(rows[0], amount=100001)
-    check('different content' in sync([mismatch], succeeds=False), 'UUID payload collision rejected')
+    changes = dict(kind='BORROW', amount=100001, account='BANK', destination='BANK',
+                   category='OTHER', person='Someone', note='Changed', occurred_at='2026-10-11T06:00:00Z')
+    for field, value in changes.items():
+        check('different content' in sync([dict(rows[0], **{field: value})], succeeds=False),
+              f'UUID collision rejects changed {field}')
+    sql("""insert into public.movements
+        select (jsonb_populate_record(null::public.movements,
+          to_jsonb(m) || jsonb_build_object('created_at', now() + interval '1 day'))).*
+        from public.movements m where m.id = '%s';""" % rows[0]['id'], owner=OWNER)
+    check(len(sync([])) == 7, 'direct retry ignores creation time')
+    for payload in ('null', "'null'::jsonb", "'{}'::jsonb", "'1'::jsonb"):
+        check('Expected an array' in sql(f'select public.sync_ledger({payload});', owner=OWNER, succeeds=False),
+              f'invalid sync input rejected: {payload}')
     spoof = dict(record('INCOME', 1), owner_id=OTHER)
     check('another owner' in sync([spoof], succeeds=False), 'client-supplied other owner rejected')
     check('violates check constraint' in sync([record('TRANSFER', 1, destination='CASH')], succeeds=False), 'self-transfer rejected')
@@ -115,6 +126,11 @@ try:
     # A scalar JSON snapshot must include more than PostgREST's default 1000 rows.
     many = [record('INCOME', 1) for _ in range(1001)]
     check(len(sync(many, OTHER)) == 1006, 'snapshot contains all records beyond 1000 rows')
+    check(len(sync([record('EXPENSE', 40000, account='BANK', category='OTHER')])) == 8,
+          'transfer destination funds can be spent exactly')
+    for account in ('BANK', 'BKASH'):
+        check('Insufficient' in sync([record('EXPENSE', 1, account=account, category='OTHER')], succeeds=False),
+              f'{account} cannot spend funds held in another account')
     print(f'{checks} database checks passed.')
 finally:
     subprocess.run(['dropdb', DB], check=True, env=os.environ)

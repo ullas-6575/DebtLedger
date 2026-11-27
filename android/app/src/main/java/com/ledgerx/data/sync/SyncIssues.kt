@@ -1,12 +1,22 @@
 package com.ledgerx.data.sync
 
+import android.content.Context
+import com.ledgerx.BuildConfig
 import io.github.jan.supabase.exceptions.RestException
+import io.github.jan.supabase.exceptions.HttpRequestException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.serialization.SerializationException
 import java.io.IOException
 
-data class SyncProgress(val running: Boolean = false, val lastSuccessAt: Long? = null, val error: String? = null)
+internal class SyncSessionException : IllegalStateException()
+internal class RecoveryUnavailableException : IllegalStateException()
+internal fun requireRecoverySupport(action: String, supported: Boolean) {
+    if (action in setOf("UNDO", "RESTORE") && !supported) throw RecoveryUnavailableException()
+}
+
+data class SyncProgress(val running: Boolean = false, val lastSuccessAt: Long? = null, val error: String? = null, val supportsRecovery: Boolean = false)
 
 object SyncHealth {
     private val mutable = MutableStateFlow<Map<String, SyncProgress>>(emptyMap())
@@ -14,16 +24,33 @@ object SyncHealth {
     fun update(owner: String, change: (SyncProgress) -> SyncProgress) {
         mutable.update { it + (owner to change(it[owner] ?: SyncProgress())) }
     }
+    fun loadRecoverySupport(context: Context, owner: String) {
+        val supported=context.getSharedPreferences("ledger_features",Context.MODE_PRIVATE)
+            .getBoolean("${BuildConfig.SUPABASE_URL}:$owner",false)
+        update(owner) { it.copy(supportsRecovery=supported) }
+    }
+    fun setRecoverySupport(context: Context, owner: String, supported: Boolean) {
+        context.getSharedPreferences("ledger_features",Context.MODE_PRIVATE).edit()
+            .putBoolean("${BuildConfig.SUPABASE_URL}:$owner",supported).apply()
+        update(owner) { it.copy(supportsRecovery=supported) }
+    }
 }
 
 /** Never display exception.message: SDK exceptions can contain request headers/tokens. */
 fun syncIssue(error: Exception): String = when (error) {
+    is RecoveryUnavailableException -> "Update the cloud database to enable recoverable Trash, then retry sync. Your records have not been removed."
+    is SyncSessionException -> "Your sign-in session is unavailable. Connect and retry, or sign in again. Your local records are safe."
+    is SerializationException -> "The cloud response could not be read. Update the app and check the database setup. Your local records are safe."
     is RestException -> serverSyncIssue(error.statusCode, error.error)
-    is IOException -> "Connection interrupted. Your changes are saved and will retry when connected."
+    is IOException, is HttpRequestException -> "Connection interrupted. Your changes are saved and will retry when connected."
     else -> "Sync could not finish. Your changes are saved; retry shortly."
 }
 
 fun serverSyncIssue(status: Int, error: String): String = when {
+    error.contains("recovery period expired", true) -> "The 30-day recovery period has ended. This record can no longer be restored."
+    error.contains("recovery Trash", true) -> "This record is no longer in recovery Trash. Sync to refresh the list."
+    error.contains("cannot be restored", true) || error.contains("invalidate later repayments", true) ->
+        "The loan or its repayments have changed. Review the latest records before restoring."
     error.contains("Undo later repayments", true) || error.contains("Undo repayments before", true) ->
         "Undo the repayments for this loan first, then retry this undo from Cloud sync."
     error.contains("Undo would leave", true) ->
@@ -48,5 +75,5 @@ fun serverSyncIssue(status: Int, error: String): String = when {
     else -> "The server rejected this change (HTTP $status). The record is saved locally for review."
 }
 
-fun isTransientSyncError(error: Exception) = error is IOException ||
+fun isTransientSyncError(error: Exception) = error is IOException || error is HttpRequestException ||
     (error is RestException && (error.statusCode == 429 || error.statusCode >= 500 || error.statusCode == 401))

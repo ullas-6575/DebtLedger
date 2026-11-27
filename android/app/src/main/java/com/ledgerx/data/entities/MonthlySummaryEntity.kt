@@ -16,5 +16,7 @@ data class MonthlySummaryEntity(
     @SerialName("expense_minor") val expenseMinor: Long,
     @SerialName("transaction_count") val transactionCount: Int,
     @SerialName("generated_at") val generatedAt: Long,
-    @SerialName("version") val version: Int
+    @SerialName("version") val version: Int,
+    @ColumnInfo(defaultValue = "0") @SerialName("transfer_in_minor") val transferInMinor: Long = 0,
+    @ColumnInfo(defaultValue = "0") @SerialName("transfer_out_minor") val transferOutMinor: Long = 0
 )

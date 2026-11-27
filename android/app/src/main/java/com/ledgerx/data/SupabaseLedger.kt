@@ -18,6 +18,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.net.URI
 import java.time.Instant
+import java.time.OffsetDateTime
 
 // SDK 2.x predates publishable keys: these belong in apikey, never as a JWT.
 internal val PublishableKeyHeaders = createClientPlugin("PublishableKeyHeaders") {
@@ -126,7 +127,7 @@ data class CloudMovement(
     fun model() = Movement(
         id, Kind.valueOf(kind), amount, Account.valueOf(account),
         destination?.let(Account::valueOf), category?.let(Category::valueOf),
-        person, note, Instant.parse(occurredAt).toEpochMilli()
+        person, note, OffsetDateTime.parse(occurredAt).toInstant().toEpochMilli()
     )
 
     companion object {

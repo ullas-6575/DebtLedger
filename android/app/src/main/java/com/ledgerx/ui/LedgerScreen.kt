@@ -20,12 +20,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ledgerx.data.entities.*
+import com.ledgerx.data.CloudMovement
 import com.ledgerx.data.repository.*
 import com.ledgerx.domain.*
 import com.ledgerx.ui.theme.*
 import java.time.Instant
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 
 internal fun displayDate(time: Long) = Instant.ofEpochMilli(time).atZone(LedgerZone).format(DateTimeFormatter.ofPattern("dd MMM yyyy"))
 internal fun personName(state: LedgerState, id: String) = state.snapshot.profiles.find { it.id == id }?.displayName ?: "Ledger member"
@@ -46,9 +49,17 @@ internal fun LedgerState.syncLabel() = when {
     sync.lastSuccessAt != null -> "Up to date"
     else -> "Saved on this device"
 }
-private fun thisMonth(state: LedgerState) = state.snapshot.transactions.filter {
-    YearMonth.from(Instant.ofEpochMilli(it.occurredAt).atZone(LedgerZone)) == YearMonth.now(LedgerZone)
+private fun monthOf(time: Long) = YearMonth.from(Instant.ofEpochMilli(time).atZone(LedgerZone))
+internal fun transactionsInMonth(rows: List<TransactionEntity>, month: YearMonth) = rows.filter {
+    it.summaryStatus == "ACTIVE" && monthOf(it.occurredAt) == month
 }
+private fun thisMonth(state: LedgerState) = transactionsInMonth(state.snapshot.transactions, YearMonth.now(LedgerZone))
+internal fun expensesForMonth(snapshot: LedgerSnapshot, month: YearMonth): Map<String?, Long> = (
+    snapshot.summaries.filter { it.year == month.year && it.month == month.monthValue }
+        .map { it.categoryId to it.expenseMinor } +
+    transactionsInMonth(snapshot.transactions, month).filter { it.type == "EXPENSE" }
+        .map { it.categoryId to it.amountMinor }
+).groupBy({ it.first }, { it.second }).mapValues { it.value.sum() }.filterValues { it > 0 }
 private fun outstanding(state: LedgerState): Pair<Long, Long> {
     val legacy = Ledger.summarize(state.legacy)
     val loans = state.snapshot.loans.filter { it.status in setOf("ACTIVE", "PARTIALLY_REPAID") }
@@ -206,24 +217,23 @@ private fun StatCard(label: String, amount: Long, color: Color, modifier: Modifi
     }
 }
 @Composable
-private fun SpendingCard(state: LedgerState) {
-    val rows = thisMonth(state).filter { it.type == "EXPENSE" }
-    val total = rows.sumOf { it.amountMinor }
+private fun SpendingCard(state: LedgerState, month: YearMonth = YearMonth.now(LedgerZone)) {
+    val expenses = expensesForMonth(state.snapshot, month)
+    val total = expenses.values.sum()
     WhiteCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Monthly expenses", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Text(YearMonth.now(LedgerZone).format(DateTimeFormatter.ofPattern("MMMM yyyy")), style = MaterialTheme.typography.bodySmall, color = Muted)
+                Text(month.format(DateTimeFormatter.ofPattern("MMMM yyyy")), style = MaterialTheme.typography.bodySmall, color = Muted)
             }
             Text(Money.format(total), fontWeight = FontWeight.Bold)
         }
-        if (rows.isEmpty()) Text("No spending recorded this month.", color = Muted, style = MaterialTheme.typography.bodyMedium)
-        rows.groupBy { it.categoryId }.entries.sortedByDescending { it.value.sumOf { t -> t.amountMinor } }.forEach { (id, entries) ->
+        if (expenses.isEmpty()) Text("No spending recorded this month.", color = Muted, style = MaterialTheme.typography.bodyMedium)
+        expenses.entries.sortedByDescending { it.value }.forEach { (id, amount) ->
             val category = state.snapshot.categories.find { it.id == id }
-            val amount = entries.sumOf { it.amountMinor }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row {
-                    Text("${category?.icon ?: "📦"}  ${category?.name ?: "Other"}", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    Text(category?.name ?: "Other", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                     Text(Money.format(amount), style = MaterialTheme.typography.bodyMedium)
                 }
                 LinearProgressIndicator(progress = { if (total > 0) amount.toFloat() / total else 0f }, modifier = Modifier.fillMaxWidth().height(4.dp), color = Green, trackColor = GreenSurface)
@@ -285,32 +295,75 @@ private fun LoansPanel(state: LedgerState, modifier: Modifier, friends: () -> Un
 }
 @Composable
 private fun HistoryPanel(state: LedgerState, controller: LedgerController, modifier: Modifier) {
-    var trash by rememberSaveable { mutableStateOf(false) }
+    var view by rememberSaveable { mutableStateOf("This month") }
+    val month = YearMonth.now(LedgerZone)
+    val trash = view == "Trash"
     val s = state.snapshot
-    val rows = s.transactions.filter { (it.summaryStatus == "TRASHED") == trash }.sortedByDescending { it.occurredAt }
+    val rows = (if (trash) s.transactions.filter { it.summaryStatus == "TRASHED" }
+        else transactionsInMonth(s.transactions, month)).sortedByDescending { it.occurredAt }
+    val privateRows = state.legacy.filter { monthOf(it.occurredAt) == month }.sortedByDescending { it.occurredAt }
     LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(20.dp, 8.dp, 20.dp, 100.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item { SectionTitle("History") }
         item { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(!trash, { trash = false }, { Text("All records") })
-            FilterChip(trash, { trash = true }, { Text("Trash") }, leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null, Modifier.size(18.dp)) })
+            listOf("This month", "Monthly", "Trash").forEach { label ->
+                FilterChip(view == label, { view = label }, { Text(label) })
+            }
         } }
-        if (trash) item { Text("Original details stay in Trash for 30 days. Once backed up, they are permanently deleted; monthly totals remain.", color = Muted, style = MaterialTheme.typography.bodyMedium) }
-        if (!trash) {
-            val summaries = s.summaries.sortedWith(compareByDescending<MonthlySummaryEntity> { it.year }.thenByDescending { it.month }).groupBy { Triple(it.year, it.month, it.categoryId) }.values.toList()
-            items(summaries, key = { "summary:${it.first().id}" }) { group -> SummaryTile(group, state) }
+        if (view == "Monthly") {
+            val months = (listOf(month) + s.summaries.filter { it.expenseMinor > 0 }.map { YearMonth.of(it.year, it.month) } +
+                s.transactions.filter { it.summaryStatus == "ACTIVE" && it.type == "EXPENSE" }.map { monthOf(it.occurredAt) })
+                .distinct().sortedDescending()
+            items(months, key = { "month:$it" }) { SpendingCard(state, it) }
+        } else {
+            if (trash) item { Text("Removed records can be restored for 30 days. Monthly archive details are still included in your totals; only their details expire after 30 days.", color = Muted, style = MaterialTheme.typography.bodyMedium) }
+            if (trash && s.trash.isNotEmpty()) {
+                item { SectionTitle("Removed records · recoverable") }
+                items(s.trash, key = { "removed:${it.entityType}:${it.entityId}" }) { RemovedRecordCard(it, state, controller) }
+            }
+            if (trash && rows.isNotEmpty()) item { SectionTitle("Monthly archive · included in totals") }
+            if (rows.isEmpty() && (if (trash) s.trash.isEmpty() else privateRows.isEmpty())) item {
+                EmptyState(if (trash) "Trash is empty" else "No records this month", if (trash) "Closed-month originals appear here after monthly summaries are created." else "This month's income, expenses, transfers and private loan records will appear here.")
+            }
+            items(rows, key = { it.id }) {
+                TransactionTile(it, s.categories) { UndoRecordButton(state, controller, "TRANSACTION", it.id) }
+            }
+            if (!trash && privateRows.isNotEmpty()) {
+                item { SectionTitle("Private loan records") }
+                items(privateRows, key = { "private:${it.id}" }) { movement -> WhiteCard {
+                    Text("${movement.kind.label} · ${movement.person}", fontWeight = FontWeight.SemiBold)
+                    Text("${Money.format(movement.amount)} · ${movement.account.label} · ${displayDate(movement.occurredAt)}", color = Muted)
+                    if (movement.note.isNotBlank()) Text(movement.note)
+                    UndoRecordButton(state, controller, "PRIVATE_MOVEMENT", movement.id)
+                } }
+            }
         }
-        if (rows.isEmpty() && (trash || s.summaries.isEmpty())) item { EmptyState(if (trash) "Trash is empty" else "No records yet", if (trash) "Closed-month originals appear here after monthly summaries are created." else "Your income, expenses and transfers will appear here.") }
-        items(rows, key = { it.id }) {
-            Column { TransactionTile(it, s.categories); UndoRecordButton(state, controller, "TRANSACTION", it.id) }
+    }
+}
+
+internal fun recordDescription(state: LedgerState, type: String, id: String, payload: String? = null): String {
+    return when (type) {
+        "TRANSACTION" -> {
+            val t = payload?.let { LedgerJson.decodeFromString<TransactionEntity>(it) }
+                ?: state.snapshot.transactions.find { it.id == id } ?: return "Transaction"
+            val category = state.snapshot.categories.find { it.id == t.categoryId }?.name?.let { "$it · " }.orEmpty()
+            "$category${statusLabel(t.type)} · ${Money.format(t.amountMinor)} · ${accountName(t.account)}${t.destination?.let { " → ${accountName(it)}" }.orEmpty()}\n${displayDate(t.occurredAt)}${t.description.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()}"
         }
-        if (!trash && state.legacy.isNotEmpty()) {
-            item { SectionTitle("Private loan records") }
-            items(state.legacy.sortedByDescending { it.occurredAt }, key = { "private:${it.id}" }) { movement -> WhiteCard {
-                Text("${movement.kind.label} · ${movement.person}", fontWeight = FontWeight.SemiBold)
-                Text("${Money.format(movement.amount)} · ${movement.account.label} · ${displayDate(movement.occurredAt)}", color = Muted)
-                if (movement.note.isNotBlank()) Text(movement.note)
-                UndoRecordButton(state, controller, "PRIVATE_MOVEMENT", movement.id)
-            } }
+        "PRIVATE_MOVEMENT" -> {
+            val m = payload?.let { LedgerJson.decodeFromString<CloudMovement>(it).model() }
+                ?: state.legacy.find { it.id == id } ?: return "Private loan record"
+            "${m.kind.label} · ${m.person} · ${Money.format(m.amount)}\n${m.account.label} · ${displayDate(m.occurredAt)}${m.note.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()}"
+        }
+        "LOAN" -> {
+            val loan = payload?.let { LedgerJson.decodeFromString<LoanEntity>(it) }
+                ?: state.snapshot.loans.find { it.id == id } ?: return "Shared loan"
+            "Shared loan · ${personName(state, otherPerson(loan, state.owner))}\n${Money.format(loan.principalMinor)} · ${displayDate(loan.createdAt)}"
+        }
+        else -> {
+            val event = payload?.let { LedgerJson.decodeFromString<LoanEventEntity>(it) }
+                ?: state.snapshot.events.find { it.id == id } ?: return "Loan repayment"
+            val loan = state.snapshot.loans.find { it.id == event.loanId }
+            val person = loan?.let { personName(state, otherPerson(it, state.owner)) } ?: "Shared loan"
+            "$person · ${statusLabel(event.type)} · ${Money.format(event.amountMinor ?: 0)}\n${displayDate(event.createdAt)}"
         }
     }
 }
@@ -318,41 +371,52 @@ private fun HistoryPanel(state: LedgerState, controller: LedgerController, modif
 @Composable
 internal fun UndoRecordButton(state: LedgerState, controller: LedgerController, type: String, id: String) {
     var confirm by rememberSaveable(id) { mutableStateOf(false) }
+    val description = recordDescription(state, type, id)
     val pending = state.queue.find { it.entityType == type && it.entityId == id && it.action == "UNDO" }
-    TextButton(onClick = { confirm = true }, enabled = !state.busy && pending == null) {
-        Text(if (pending != null) "Undo waiting to sync" else "Undo transaction")
+    TextButton(onClick = { confirm = true }, enabled = !state.busy && pending == null,
+        modifier = Modifier.semantics { contentDescription = "Reverse and move to Trash: $description" }) {
+        Text(if (pending != null) "Reversal waiting to sync" else "Reverse & move to Trash")
     }
     pending?.lastError?.let { Text(it, color = Red, style = MaterialTheme.typography.bodySmall) }
-    if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("Undo this transaction?") },
-        text = { Text("Reverse this record's effect on balances after sync. Undo is blocked if it would leave insufficient funds or invalidate later repayments.") },
-        confirmButton = { TextButton(onClick = { confirm = false; controller.undo(type, id) }) { Text("Undo transaction") } },
+    if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("Reverse and move to Trash?") },
+        text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(description, fontWeight = FontWeight.SemiBold)
+            Text(if (state.sync.supportsRecovery) "This reverses this record's effect on balances after sync. You can restore it from History → Trash for 30 days. Removal is blocked if it would invalidate balances or repayments."
+                else "Apply the cloud database recovery update and sync first. This record will stay unchanged until recoverable Trash is available.")
+        } },
+        confirmButton = { TextButton(onClick = { confirm = false; controller.undo(type, id) }, enabled = state.sync.supportsRecovery) { Text("Reverse record") } },
         dismissButton = { TextButton(onClick = { confirm = false }) { Text("Keep record") } })
 }
 @Composable
-private fun SummaryTile(group: List<MonthlySummaryEntity>, state: LedgerState) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    val summary = group.first()
-    val category = state.snapshot.categories.find { it.id == summary.categoryId }
+private fun RemovedRecordCard(record: RecordTrashEntity, state: LedgerState, controller: LedgerController) {
+    var confirm by rememberSaveable(record.entityType, record.entityId) { mutableStateOf(false) }
+    val description = recordDescription(state, record.entityType, record.entityId, record.payload)
+    val pending = state.queue.find { it.entityType == record.entityType && it.entityId == record.entityId && it.action == "RESTORE" }
     WhiteCard {
-        Text("${category?.icon ?: "📦"}  ${category?.name ?: "Other"}", fontWeight = FontWeight.SemiBold)
-        Text("${YearMonth.of(summary.year, summary.month).format(DateTimeFormatter.ofPattern("MMMM yyyy"))} · ${group.sumOf { it.transactionCount }} records", style = MaterialTheme.typography.bodySmall, color = Muted)
-        Text("Income ${Money.format(group.sumOf { it.incomeMinor })} · Spent ${Money.format(group.sumOf { it.expenseMinor })}", style = MaterialTheme.typography.bodyMedium)
-        val ids = group.map { it.id }.toSet()
-        val details = state.snapshot.transactions.filter { it.summaryId in ids }
-        if (details.isEmpty()) Text("Original details deleted", style = MaterialTheme.typography.bodySmall, color = Muted)
-        else {
-            TextButton(onClick = { expanded = !expanded }, contentPadding = PaddingValues(0.dp)) { Text(if (expanded) "Hide originals" else "View originals in Trash") }
-            if (expanded) details.forEach { TransactionTile(it, state.snapshot.categories) }
+        Text(description, fontWeight = FontWeight.SemiBold)
+        Text("Reversed · excluded from balances", color = Muted, style = MaterialTheme.typography.bodySmall)
+        Text("Recover until ${displayDate(record.deleteAfter)}", color = Muted, style = MaterialTheme.typography.bodySmall)
+        TextButton(onClick = { confirm = true }, enabled = !state.busy && pending == null,
+            modifier = Modifier.semantics { contentDescription = "Restore: $description" }) {
+            Text(if (pending == null) "Restore record" else "Restore waiting to sync")
         }
+        pending?.lastError?.let { Text(it, color = Red, style = MaterialTheme.typography.bodySmall) }
     }
+    if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("Restore this record?") },
+        text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(description, fontWeight = FontWeight.SemiBold)
+            Text("This reapplies the record after sync if balances and repayments remain valid. Older income, expenses and transfers return to their original month's totals.")
+        } },
+        confirmButton = { TextButton(onClick = { confirm = false; controller.restore(record.entityType, record.entityId) }, enabled = state.sync.supportsRecovery) { Text("Restore record") } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } })
 }
 @Composable
-internal fun TransactionTile(t: TransactionEntity, categories: List<CategoryEntity>) {
+internal fun TransactionTile(t: TransactionEntity, categories: List<CategoryEntity>, actions: @Composable ColumnScope.() -> Unit = {}) {
     val category = categories.find { it.id == t.categoryId }
     WhiteCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).padding(end = 10.dp)) {
-                Text(if (t.type == "TRANSFER") "Account transfer" else "${category?.icon ?: "📦"}  ${category?.name ?: statusLabel(t.type)}", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyLarge)
+                Text(if (t.type == "TRANSFER") "Account transfer" else category?.name ?: statusLabel(t.type), fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyLarge)
                 Text("${accountName(t.account)}${t.destination?.let { " → ${accountName(it)}" }.orEmpty()} · ${displayDate(t.occurredAt)}", style = MaterialTheme.typography.bodySmall, color = Muted)
             }
             Text("${when (t.type) { "INCOME" -> "+"; "EXPENSE" -> "−"; else -> "" }}${Money.format(t.amountMinor)}", color = when (t.type) { "INCOME" -> Green; "EXPENSE" -> Red; else -> Ink }, fontWeight = FontWeight.SemiBold)
@@ -360,5 +424,6 @@ internal fun TransactionTile(t: TransactionEntity, categories: List<CategoryEnti
         if (t.description.isNotBlank()) Text(t.description, style = MaterialTheme.typography.bodySmall, color = Muted)
         if (t.syncStatus != "SYNCED") Text("Saved locally · awaiting sync", color = Muted, style = MaterialTheme.typography.labelSmall)
         t.deleteAfter?.let { Text("Deletes ${displayDate(it)}${if (t.syncStatus != "SYNCED") " after backup is confirmed" else ""}", color = Muted, style = MaterialTheme.typography.bodySmall) }
+        actions()
     }
 }

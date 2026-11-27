@@ -34,8 +34,7 @@ create table public.movements (
 create index movements_owner_date on public.movements(owner_id, occurred_at desc);
 alter table public.profiles enable row level security;
 alter table public.movements enable row level security;
-revoke all on public.profiles, public.movements from anon;
-revoke all on public.profiles, public.movements from authenticated;
+revoke all on public.profiles, public.movements from anon, authenticated;
 grant select, insert on public.profiles, public.movements to authenticated;
 create policy own_profile_read on public.profiles for select to authenticated using ((select auth.uid()) = id);
 create policy own_profile_insert on public.profiles for insert to authenticated with check ((select auth.uid()) = id);
@@ -83,22 +82,18 @@ begin
 
   select * into previous from public.movements m where m.id = new.id;
   if found then
-    if (previous.owner_id, previous.kind, previous.amount, previous.account,
-        previous.destination, previous.category, previous.person, previous.note, previous.occurred_at)
-       is distinct from
-       (new.owner_id, new.kind, new.amount, new.account,
-        new.destination, new.category, new.person, new.note, new.occurred_at) then
+    previous.created_at := new.created_at; -- Creation time is not part of retry identity.
+    if previous is distinct from new then
       raise exception 'Record id already exists with different content' using errcode = '22023';
     end if;
     return null; -- An identical retry is a no-op, even if the money is now spent.
   end if;
 
-  select coalesce(sum(
-    case when m.account = new.account then
-      case when m.kind in ('INCOME', 'BORROW', 'RECEIVE_REPAYMENT') then m.amount else -m.amount end
-      else 0 end
-    + case when m.kind = 'TRANSFER' and m.destination = new.account then m.amount else 0 end
-  ), 0) into account_balance from public.movements m where m.owner_id = new.owner_id;
+  select coalesce(sum(case
+    when m.kind in ('INCOME', 'BORROW', 'RECEIVE_REPAYMENT') or m.destination = new.account then m.amount
+    else -m.amount end), 0)
+    into account_balance from public.movements m
+    where m.owner_id = new.owner_id and (m.account = new.account or m.destination = new.account);
 
   if new.kind in ('EXPENSE', 'TRANSFER', 'LEND', 'PAY_REPAYMENT') and account_balance < new.amount then
     raise exception 'Insufficient account balance' using errcode = '22023';
@@ -135,12 +130,11 @@ as $$
 declare
   owner uuid := (select auth.uid());
   entry jsonb;
-  snapshot jsonb;
 begin
   if owner is null then
     raise exception 'Sign in before syncing' using errcode = '42501';
   end if;
-  if records is null or jsonb_typeof(records) <> 'array' then
+  if jsonb_typeof(records) is distinct from 'array' then
     raise exception 'Expected an array of records' using errcode = '22023';
   end if;
   perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(owner::text, 0));
@@ -155,9 +149,10 @@ begin
       coalesce(entry ->> 'note', ''), (entry ->> 'occurred_at')::timestamptz
     );
   end loop;
-  select coalesce(jsonb_agg(to_jsonb(m) order by m.occurred_at, m.created_at, m.id), '[]'::jsonb)
-    into snapshot from public.movements m where m.owner_id = owner;
-  return jsonb_build_object('movements', snapshot);
+  return jsonb_build_object('movements', (
+    select coalesce(jsonb_agg(m order by m.occurred_at, m.created_at, m.id), '[]'::jsonb)
+    from public.movements m where m.owner_id = owner
+  ));
 end;
 $$;
 revoke all on function public.sync_ledger(jsonb) from public, anon;

@@ -9,8 +9,10 @@ import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import com.ledgerx.data.LedgerDatabase
 import com.ledgerx.data.migration.Migration2to3
 import com.ledgerx.data.migration.Migration1to2
+import com.ledgerx.data.migration.Migration3to4
 import com.ledgerx.data.entities.*
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
 import org.junit.*
 import org.junit.Assert.*
 import org.junit.runner.RunWith
@@ -126,12 +128,22 @@ class TransactionRepositoryTest {
         assertEquals("income",rows[rows.size-2].entityId)
         assertEquals("expense",rows.last().entityId)
     }
-    @Test fun transferNeverCompacts()=runBlocking {
+    @Test fun transfersCompactAndExpireWithoutChangingEitherAccountOrExpenses()=runBlocking {
         repo.initialize()
         db.transactionDao().put(oldRow().copy(type="TRANSFER",destination="CASH",categoryId=null))
+        val before=balances(repo.current())
         repo.compact(1791500000000)
-        assertTrue(db.monthlySummaryDao().all().isEmpty())
-        assertEquals("ACTIVE",db.transactionDao().all().single().summaryStatus)
+        assertEquals(before,balances(repo.current()))
+        assertEquals(0L,repo.current().summaries.sumOf { it.expenseMinor })
+        assertEquals(2,repo.current().summaries.size)
+        val row=db.transactionDao().all().single()
+        assertEquals("TRASHED",row.summaryStatus)
+        repo.compact(1791500000000)
+        assertEquals(before,balances(repo.current()))
+        db.transactionDao().put(row.copy(syncStatus="SYNCED"))
+        repo.compact(row.deleteAfter!!)
+        assertTrue(db.transactionDao().all().isEmpty())
+        assertEquals(before,balances(repo.current()))
     }
     @Test fun pendingLocalMonthSurvivesRemoteSnapshot()=runBlocking {
         repo.initialize(); val t=oldRow(); db.transactionDao().put(t)
@@ -185,11 +197,12 @@ class TransactionRepositoryTest {
                 Migration1to2.migrate(db)
                 db.execSQL("INSERT INTO sync_queue VALUES ('receipt','LOAN_EVENT','event','REJECT','{}',100,3,200)")
                 db.execSQL("INSERT INTO movements VALUES ('income','INCOME',100000,'CASH',NULL,NULL,NULL,'original',1600000000000)")
+                db.execSQL("INSERT INTO monthly_summaries VALUES ('month','owner',2026,10,'owner:other','CASH',1000,250,3,1,1)")
             }
             override fun onUpgrade(db:SupportSQLiteDatabase,oldVersion:Int,newVersion:Int) {}
         }).build())
         helper.writableDatabase; helper.close()
-        val migrated=Room.databaseBuilder(context,LedgerDatabase::class.java,name).addMigrations(Migration2to3).allowMainThreadQueries().build()
+        val migrated=Room.databaseBuilder(context,LedgerDatabase::class.java,name).addMigrations(Migration2to3,Migration3to4).allowMainThreadQueries().build()
         try {
             val row=migrated.syncQueueDao().all().single()
             assertEquals("receipt",row.id)
@@ -197,6 +210,12 @@ class TransactionRepositoryTest {
             assertEquals(0,row.attempts)
             assertNull(row.lastError)
             assertEquals(100000L,migrated.movements().all().single().amount)
+            assertTrue(migrated.recordTrashDao().all().isEmpty())
+            val summary=migrated.monthlySummaryDao().all().single()
+            assertEquals(1000L,summary.incomeMinor)
+            assertEquals(250L,summary.expenseMinor)
+            assertEquals(0L,summary.transferInMinor)
+            assertEquals(0L,summary.transferOutMinor)
         } finally { migrated.close();context.deleteDatabase(name) }
     }
     @Test fun migrationPreservesAllOldRowsAndImportsOnlyOnce()=runBlocking {
@@ -211,7 +230,7 @@ class TransactionRepositoryTest {
             override fun onUpgrade(db:SupportSQLiteDatabase,oldVersion:Int,newVersion:Int) {}
         }).build())
         helper.writableDatabase; helper.close()
-        val migrated=Room.databaseBuilder(context,LedgerDatabase::class.java,name).addMigrations(Migration1to2, Migration2to3).allowMainThreadQueries().build()
+        val migrated=Room.databaseBuilder(context,LedgerDatabase::class.java,name).addMigrations(Migration1to2, Migration2to3, Migration3to4).allowMainThreadQueries().build()
         try {
             val r=TransactionRepository(migrated,owner);r.initialize();r.initialize()
             assertEquals(2,migrated.movements().all().size)
@@ -221,5 +240,37 @@ class TransactionRepositoryTest {
             assertEquals(1,migrated.syncQueueDao().all().count { it.entityType=="LEGACY_IMPORT" })
             assertEquals(80000L,balances(r.current(),r.legacy(),owner).getValue("CASH"))
         } finally { migrated.close();context.deleteDatabase(name) }
+    }
+
+    @Test fun restoreQueueSurvivesDeletionMarkersAndRestoredSnapshotsClearThem()=runBlocking {
+        repo.initialize()
+        val row=oldRow().copy(occurredAt=System.currentTimeMillis())
+        val trash=RecordTrashEntity(owner,"TRANSACTION",row.id,LedgerJson.encodeToString(row),System.currentTimeMillis(),System.currentTimeMillis()+TRASH_RETENTION_MS)
+        val deleted=DeletionEntity(row.id,owner,System.currentTimeMillis())
+        repo.merge(LedgerSnapshot(deletions=listOf(deleted),trash=listOf(trash),recoverySupported=true))
+        repo.restore("TRANSACTION",row.id);repo.restore("TRANSACTION",row.id)
+        repo.compact()
+        assertEquals(1,db.syncQueueDao().all().count { it.action=="RESTORE" && it.entityId==row.id })
+        assertTrue(db.transactionDao().all().isEmpty())
+        assertEquals(1,db.recordTrashDao().all().size)
+        repo.merge(LedgerSnapshot(transactions=listOf(row.copy(syncStatus="SYNCED")),recoverySupported=true))
+        assertEquals(row.id,db.transactionDao().all().single().id)
+        assertTrue(db.deletionDao().all().isEmpty())
+        assertTrue(db.recordTrashDao().all().isEmpty())
+    }
+
+    @Test fun recoveryTrashRejectsOtherOwnersAndExpiresWithoutAffectingMonthlyHistory()=runBlocking {
+        repo.initialize()
+        val summary=MonthlySummaryEntity("summary",owner,2020,9,categoryKey(owner,"other"),"CASH",10000,1250,4,0,1)
+        val now=System.currentTimeMillis()
+        val trash=RecordTrashEntity(owner,"TRANSACTION","removed","{}",now-TRASH_RETENTION_MS,now)
+        db.monthlySummaryDao().put(summary)
+        db.recordTrashDao().put(listOf(trash))
+        repo.compact(now)
+        assertTrue(db.recordTrashDao().all().isEmpty())
+        assertEquals(summary,db.monthlySummaryDao().all().single())
+        try { repo.merge(LedgerSnapshot(trash=listOf(trash.copy(userId="another-owner")),recoverySupported=true)); fail("Cross-owner Trash must fail") }
+        catch (_:IllegalArgumentException) { }
+        assertEquals(summary,db.monthlySummaryDao().all().single())
     }
 }

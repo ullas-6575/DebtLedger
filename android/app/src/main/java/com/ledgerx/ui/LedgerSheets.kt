@@ -78,7 +78,7 @@ internal fun AddPanel(state: LedgerState, controller: LedgerController, dismiss:
             Text("Uses the original loan accounts. Lenders record money received directly; borrower proposals need lender approval. Balances update after sync.", color = Muted, style = MaterialTheme.typography.bodySmall)
         } else Choice(if (type == "TRANSFER") "From account" else "Account", account, accounts) { account = it }
         if (type == "TRANSFER") Choice("To account", destination, accounts.filter { it.first != account }) { destination = it }
-        if (type in setOf("INCOME", "EXPENSE")) Choice("Category", category, state.snapshot.categories.sortedBy { it.sortOrder }.map { it.id to "${it.icon} ${it.name}" }) { category = it }
+        if (type in setOf("INCOME", "EXPENSE")) Choice("Category", category, state.snapshot.categories.sortedBy { it.sortOrder }.map { it.id to it.name }) { category = it }
         if (privateLoan && type in setOf("LEND", "BORROW", "REPAYMENT")) {
             if (type == "REPAYMENT") {
                 Choice("Person", person, com.ledgerx.domain.Ledger.summarize(state.legacy).people.filterValues { it != 0L }.map { (name, balance) -> name to "$name · ${if (balance > 0) "Receive" else "Pay"} ${Money.format(kotlin.math.abs(balance))}" }) { person = it }
@@ -193,14 +193,12 @@ internal fun FriendsPanel(state: LedgerState, controller: LedgerController) {
 @Composable
 internal fun CategoriesPanel(state: LedgerState, controller: LedgerController) {
     var name by rememberSaveable { mutableStateOf("") }
-    var icon by rememberSaveable { mutableStateOf("📦") }
     SheetContent("Categories", "Organize spending and monthly totals your way.") {
-        WhiteCard { state.snapshot.categories.sortedBy { it.sortOrder }.forEach { Text("${it.icon}  ${it.name}") } }
+        WhiteCard { state.snapshot.categories.sortedBy { it.sortOrder }.forEach { Text(it.name) } }
         SectionTitle("New category")
         OutlinedTextField(name, { name = it }, label = { Text("Category name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(icon, { icon = it }, label = { Text("Icon / emoji") }, singleLine = true, modifier = Modifier.fillMaxWidth())
         FormMessage(state)
-        Button(onClick = { controller.category(name, icon) { name = ""; icon = "📦" } }, enabled = !state.busy && name.isNotBlank() && icon.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text("Add category") }
+        Button(onClick = { controller.category(name) { name = "" } }, enabled = !state.busy && name.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text("Add category") }
     }
 }
 @Composable
@@ -228,6 +226,7 @@ internal fun LoanDetail(state: LedgerState, loan: LoanEntity, controller: Ledger
             Row { Text("Repaid", Modifier.weight(1f), color = Muted); Text(Money.format(loan.repaidMinor)) }
             Text("Created ${displayDate(loan.createdAt)}", color = Muted, style = MaterialTheme.typography.bodySmall)
             if (loan.description.isNotBlank()) Text(loan.description)
+            if (active && lender && loan.repaidMinor == 0L) UndoRecordButton(state, controller, "LOAN", loan.id)
         }
         FormMessage(state)
         val queued = state.queue.find { it.entityId == loan.id && it.action in setOf("ACCEPT", "REJECT") }
@@ -254,7 +253,6 @@ internal fun LoanDetail(state: LedgerState, loan: LoanEntity, controller: Ledger
                 }
             }
         }
-        if (active && lender && loan.repaidMinor == 0L) UndoRecordButton(state, controller, "LOAN", loan.id)
         val events = state.snapshot.events.filter { it.loanId == loan.id }.sortedByDescending { it.createdAt }
         if (events.isNotEmpty()) SectionTitle("Proposals & activity")
         events.forEach { event -> WhiteCard {

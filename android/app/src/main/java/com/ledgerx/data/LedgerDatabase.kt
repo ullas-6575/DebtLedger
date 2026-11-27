@@ -5,6 +5,7 @@ import com.ledgerx.data.entities.*
 import com.ledgerx.data.dao.*
 import com.ledgerx.data.migration.Migration2to3
 import com.ledgerx.data.migration.Migration1to2
+import com.ledgerx.data.migration.Migration3to4
 import androidx.room.*
 import com.ledgerx.domain.*
 import kotlinx.coroutines.flow.Flow
@@ -31,7 +32,7 @@ interface MovementDao {
     @Insert suspend fun insert(movement: MovementEntity)
     @Upsert suspend fun merge(movements: List<MovementEntity>)
 }
-@Database(entities = [MovementEntity::class, TransactionEntity::class, MonthlySummaryEntity::class, LoanEntity::class, LoanEventEntity::class, SyncQueueEntity::class, CategoryEntity::class, FriendshipEntity::class, ProfileCacheEntity::class, DeletionEntity::class], version = 3, exportSchema = false)
+@Database(entities = [MovementEntity::class, TransactionEntity::class, MonthlySummaryEntity::class, LoanEntity::class, LoanEventEntity::class, SyncQueueEntity::class, CategoryEntity::class, FriendshipEntity::class, ProfileCacheEntity::class, DeletionEntity::class, RecordTrashEntity::class], version = 4, exportSchema = false)
 abstract class LedgerDatabase : RoomDatabase() {
     abstract fun transactionDao(): TransactionDao
     abstract fun monthlySummaryDao(): MonthlySummaryDao
@@ -42,6 +43,7 @@ abstract class LedgerDatabase : RoomDatabase() {
     abstract fun friendshipDao(): FriendshipDao
     abstract fun profileCacheDao(): ProfileCacheDao
     abstract fun deletionDao(): DeletionDao
+    abstract fun recordTrashDao(): RecordTrashDao
     abstract fun movements(): MovementDao
     companion object {
         private val instances = mutableMapOf<String, LedgerDatabase>()
@@ -51,7 +53,7 @@ abstract class LedgerDatabase : RoomDatabase() {
                 "ledgerx-$scope.db"
             }
             instances.getOrPut(name) {
-                Room.databaseBuilder(context.applicationContext, LedgerDatabase::class.java, name).addMigrations(Migration1to2, Migration2to3).build()
+                Room.databaseBuilder(context.applicationContext, LedgerDatabase::class.java, name).addMigrations(Migration1to2, Migration2to3, Migration3to4).build()
             }
         }
     }

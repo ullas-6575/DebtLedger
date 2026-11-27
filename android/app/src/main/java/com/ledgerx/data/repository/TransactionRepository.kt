@@ -26,14 +26,17 @@ data class LedgerSnapshot(
     val friendships: List<FriendshipEntity> = emptyList(),
     val profiles: List<ProfileCacheEntity> = emptyList(),
     val deletions: List<DeletionEntity> = emptyList(),
-    @SerialName("legacy_movements") val legacyMovements: List<CloudMovement> = emptyList()
+    @SerialName("legacy_movements") val legacyMovements: List<CloudMovement> = emptyList(),
+    val trash: List<RecordTrashEntity> = emptyList(),
+    @SerialName("recovery_supported") val recoverySupported: Boolean = false
 )
 
 class TransactionRepository(val db: LedgerDatabase, val owner: String) {
     val snapshot = combine(
         combine(db.transactionDao().observe(), db.monthlySummaryDao().observe(), db.loanDao().observe(), db.loanEventDao().observe()) { t, s, l, e -> LedgerSnapshot(t,s,l,e) },
-        combine(db.categoryDao().observe(), db.friendshipDao().observe(), db.profileCacheDao().observe(), db.deletionDao().observe()) { c,f,p,d -> LedgerSnapshot(categories=c,friendships=f,profiles=p,deletions=d) }
-    ) { a,b -> a.copy(categories=b.categories,friendships=b.friendships,profiles=b.profiles,deletions=b.deletions) }
+        combine(db.categoryDao().observe(), db.friendshipDao().observe(), db.profileCacheDao().observe(), db.deletionDao().observe()) { c,f,p,d -> LedgerSnapshot(categories=c,friendships=f,profiles=p,deletions=d) },
+        db.recordTrashDao().observe()
+    ) { a,b,trash -> a.copy(categories=b.categories,friendships=b.friendships,profiles=b.profiles,deletions=b.deletions,trash=trash) }
 
     suspend fun initialize() = db.withTransaction {
         val firstOpen = db.categoryDao().all().isEmpty()
@@ -68,7 +71,7 @@ class TransactionRepository(val db: LedgerDatabase, val owner: String) {
         if(retained.isNotEmpty()) queue("LEGACY_IMPORT",UUID.randomUUID().toString(),"INSERT",LedgerJson.encodeToString(retained.map(CloudMovement::from)))
     }
 
-    suspend fun current() = LedgerSnapshot(db.transactionDao().all(),db.monthlySummaryDao().all(),db.loanDao().all(),db.loanEventDao().all(),db.categoryDao().all(),db.friendshipDao().all(),db.profileCacheDao().all(),db.deletionDao().all())
+    suspend fun current() = LedgerSnapshot(db.transactionDao().all(),db.monthlySummaryDao().all(),db.loanDao().all(),db.loanEventDao().all(),db.categoryDao().all(),db.friendshipDao().all(),db.profileCacheDao().all(),db.deletionDao().all(),trash=db.recordTrashDao().all())
 
     suspend fun add(type: String, amount: Long, account: String, destination: String?, category: String?, description: String) = db.withTransaction {
         require(type in setOf("INCOME","EXPENSE","TRANSFER"))
@@ -113,6 +116,13 @@ class TransactionRepository(val db: LedgerDatabase, val owner: String) {
         }
     }
 
+    suspend fun restore(type: String, id: String) = db.withTransaction {
+        require(db.recordTrashDao().all().any { it.userId == owner && it.entityType == type && it.entityId == id }) { "This record is no longer in recovery Trash." }
+        if (db.syncQueueDao().all().none { it.entityType == type && it.entityId == id && it.action == "RESTORE" }) {
+            queue(type, id, "RESTORE", "{}")
+        }
+    }
+
     suspend fun addCategory(name: String, icon: String) = db.withTransaction {
         require(name.trim().length in 1..40 && icon.length in 1..16)
         val c=CategoryEntity(UUID.randomUUID().toString(),owner,name.trim(),icon,false,db.categoryDao().all().size)
@@ -135,15 +145,24 @@ class TransactionRepository(val db: LedgerDatabase, val owner: String) {
 
     suspend fun compact(now: Long = System.currentTimeMillis()) = db.withTransaction {
         val cutoff=Instant.ofEpochMilli(now).atZone(LedgerZone).withDayOfMonth(1).toLocalDate().atStartOfDay(LedgerZone).toInstant().toEpochMilli()
-        val eligible=db.transactionDao().all().filter { it.summaryStatus=="ACTIVE" && it.type!="TRANSFER" && it.occurredAt<cutoff }
-        eligible.groupBy { t ->
+        val eligible=db.transactionDao().all().filter { it.summaryStatus=="ACTIVE" && it.occurredAt<cutoff }
+        val contributions=eligible.flatMap { t ->
+            (if(t.type=="TRANSFER") listOf(t.account,checkNotNull(t.destination)) else listOf(t.account)).map { t to it }
+        }
+        contributions.groupBy { (t,account) ->
             val d=Instant.ofEpochMilli(t.occurredAt).atZone(LedgerZone)
-            listOf(d.year.toString(),d.monthValue.toString(),t.categoryId?:categoryKey(owner,"other"),t.account)
+            listOf(d.year.toString(),d.monthValue.toString(),t.categoryId?:categoryKey(owner,"other"),account)
         }.forEach { (key,rows) ->
             val existing=db.monthlySummaryDao().all().firstOrNull { it.year==key[0].toInt() && it.month==key[1].toInt() && it.categoryId==key[2] && it.account==key[3] }
             val s=existing?:MonthlySummaryEntity(stableId("$owner:${key.joinToString(":")}"),owner,key[0].toInt(),key[1].toInt(),key[2],key[3],0,0,0,now,0)
-            db.monthlySummaryDao().put(s.copy(incomeMinor=Math.addExact(s.incomeMinor,rows.filter { it.type=="INCOME" }.sumOf { it.amountMinor }),expenseMinor=Math.addExact(s.expenseMinor,rows.filter { it.type=="EXPENSE" }.sumOf { it.amountMinor }),transactionCount=s.transactionCount+rows.size,version=s.version+1))
-            rows.forEach { db.transactionDao().put(it.copy(syncStatus="PENDING",summaryStatus="TRASHED",summaryId=s.id,trashedAt=now,deleteAfter=now+TRASH_RETENTION_MS)) }
+            val originals=rows.map { it.first }.filter { it.account==key[3] }
+            db.monthlySummaryDao().put(s.copy(
+                incomeMinor=Math.addExact(s.incomeMinor,originals.filter { it.type=="INCOME" }.sumOf { it.amountMinor }),
+                expenseMinor=Math.addExact(s.expenseMinor,originals.filter { it.type=="EXPENSE" }.sumOf { it.amountMinor }),
+                transferInMinor=Math.addExact(s.transferInMinor,rows.filter { (t,account) -> t.type=="TRANSFER" && t.destination==account }.sumOf { it.first.amountMinor }),
+                transferOutMinor=Math.addExact(s.transferOutMinor,originals.filter { it.type=="TRANSFER" }.sumOf { it.amountMinor }),
+                transactionCount=s.transactionCount+originals.size,version=s.version+1))
+            originals.forEach { db.transactionDao().put(it.copy(syncStatus="PENDING",summaryStatus="TRASHED",summaryId=s.id,trashedAt=now,deleteAfter=now+TRASH_RETENTION_MS)) }
         }
         // SYNCED Trash rows and summaries have been acknowledged together by the server.
         db.transactionDao().all().filter { it.summaryStatus=="TRASHED" && it.syncStatus=="SYNCED" && (it.deleteAfter ?: Long.MAX_VALUE)<=now }.forEach {
@@ -153,7 +172,7 @@ class TransactionRepository(val db: LedgerDatabase, val owner: String) {
         val deleted=db.deletionDao().all().map { it.id }.toSet()
         deleted.forEach { id -> db.transactionDao().delete(id); db.movements().delete(id) }
         db.syncQueueDao().all().forEach { q ->
-            if(q.entityType in setOf("TRANSACTION", "PRIVATE_MOVEMENT") && q.entityId in deleted) db.syncQueueDao().delete(q.id)
+            if(q.entityType in setOf("TRANSACTION", "PRIVATE_MOVEMENT") && q.entityId in deleted && q.action!="RESTORE") db.syncQueueDao().delete(q.id)
             if(q.entityType=="LEGACY_IMPORT") {
                 val original=LedgerJson.decodeFromString<List<CloudMovement>>(q.payload)
                 val retained=original.filter { it.id !in deleted }
@@ -161,11 +180,19 @@ class TransactionRepository(val db: LedgerDatabase, val owner: String) {
                 else if(retained.size!=original.size) db.syncQueueDao().put(q.copy(payload=LedgerJson.encodeToString(retained)))
             }
         }
+        db.recordTrashDao().deleteExpired(now)
     }
 
     suspend fun merge(remote: LedgerSnapshot) = db.withTransaction {
         require(remote.transactions.all { it.userId==owner } && remote.summaries.all { it.userId==owner } && remote.categories.all { it.userId==owner } && remote.deletions.all { it.userId==owner })
         require(remote.legacyMovements.all { it.ownerId==owner })
+        require(remote.trash.all { it.userId==owner })
+        // Only an authoritative restored row may remove a local deletion marker.
+        (remote.transactions.map { it.id } + remote.legacyMovements.map { it.id }).forEach { db.deletionDao().delete(it) }
+        if(remote.recoverySupported) {
+            db.recordTrashDao().clear()
+            db.recordTrashDao().put(remote.trash)
+        }
         db.movements().merge(remote.legacyMovements.map { MovementEntity.from(it.model()) })
         require(remote.loans.all { it.lenderId==owner || it.borrowerId==owner })
         val queued=db.syncQueueDao().all().map { it.entityId }.toSet()
@@ -192,7 +219,7 @@ fun balances(s: LedgerSnapshot, legacy: List<Movement> = emptyList(), owner: Str
     val result=Account.entries.associate { it.name to 0L }.toMutableMap()
     fun add(account: String,amount: Long) { result[account]=Math.addExact(result.getValue(account),amount) }
     Ledger.summarize(legacy).accounts.forEach { (a,v) -> add(a.name,v) }
-    s.summaries.forEach { add(it.account,Math.subtractExact(it.incomeMinor,it.expenseMinor)) }
+    s.summaries.forEach { add(it.account,Math.addExact(Math.subtractExact(it.incomeMinor,it.expenseMinor),Math.subtractExact(it.transferInMinor,it.transferOutMinor))) }
     s.transactions.filter { it.summaryStatus=="ACTIVE" }.forEach { t ->
         add(t.account,if(t.type=="INCOME") t.amountMinor else -t.amountMinor)
         if(t.type=="TRANSFER") add(checkNotNull(t.destination),t.amountMinor)

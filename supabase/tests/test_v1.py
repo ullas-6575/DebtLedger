@@ -1,5 +1,6 @@
 """Isolated v1 migration, authorization, approval and Trash regressions (local PostgreSQL only)."""
-import json, os, subprocess, uuid
+import json, os, subprocess, time, uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 DB='ledger_v1_'+uuid.uuid4().hex
 ENV=dict(os.environ,PGDATABASE=DB)
@@ -7,6 +8,8 @@ ROOT=Path(__file__).resolve().parents[2]
 A='11111111-1111-1111-1111-111111111111'
 B='22222222-2222-2222-2222-222222222222'
 C='33333333-3333-3333-3333-333333333333'
+D='44444444-4444-4444-4444-444444444444'
+E='55555555-5555-5555-5555-555555555555'
 checks=0
 
 def sql(s,who=None,fail=False,role=None):
@@ -26,7 +29,8 @@ def cmd(kind,id,action,payload,who=A,fail=False,receipt=None):
     receipt=receipt or str(uuid.uuid4())
     body=json.dumps(payload).replace("'","''")
     return sql(f"select public.ledger_command('{receipt}','{kind}','{id}','{action}','{body}');",who,fail)
-def tx(amount,who=A,kind='INCOME',date=1791500000000):
+def tx(amount,who=A,kind='INCOME',date=None):
+    if date is None: date=int(time.time()*1000)
     row=dict(id=str(uuid.uuid4()),user_id=who,type=kind,amount_minor=amount,account='CASH',destination=None,category_id=who+':other',description='',occurred_at=date)
     cmd('TRANSACTION',row['id'],'INSERT',row,who)
     return row
@@ -45,13 +49,13 @@ try:
     create schema auth; create table auth.users(id uuid primary key);
     create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('request.jwt.claim.sub',true),'')::uuid $$;
     grant usage on schema auth to authenticated,anon;
-    """+f"insert into auth.users values('{A}'),('{B}'),('{C}');")
+    """+f"insert into auth.users values('{A}'),('{B}'),('{C}'),('{D}'),('{E}');")
     for migration in sorted((ROOT/'supabase/migrations').glob('*.sql')):
         sql(migration.read_text())
     check(True,'all migrations apply cleanly')
     audit=(ROOT/'supabase/checks/data_api_access.sql').read_text()
     report=sql(audit).splitlines()
-    check(len(report)==18 and all(row.endswith('|OK') for row in report),'explicit grants and RLS match all 18 table/function access checks without automatic grants')
+    check(len(report)==21 and all(row.endswith('|OK') for row in report),'explicit grants and RLS match all 21 table/function access checks without automatic grants')
     sql(f"insert into public.profiles(id,username,display_name) values('{A}','ledger_test_a','Test A');",A)
     check(sql(f"select username from public.profiles where id='{A}';",B)=='ledger_test_a','authenticated profile creation and friend discovery work without default grants')
     check('row-level security' in sql(f"insert into public.profiles(id,username,display_name) values('{B}','forged','Forged');",A,True),'profile INSERT grant does not permit another user identity')
@@ -204,6 +208,132 @@ try:
     no_funds_id=str(uuid.uuid4())
     check('borrower' in cmd('LOAN_EVENT',no_funds_id,'RECORD',dict(direct,id=no_funds_id,amount_minor=1),fail=True),'direct repayment rejects insufficient borrower funds')
     check('permission denied' in sql("select private.ledger_command_v3(gen_random_uuid(),'CATEGORY','x','INSERT','{}');",A,True),'old command implementation is not callable by clients')
+    check(snap(D)['recovery_supported'],'snapshot advertises recoverable Trash support')
+    old_income=tx(100000,D,date=1600000000000)
+    old_expense=tx(1000,D,kind='EXPENSE',date=1600000001000)
+    tx(2000,D,kind='EXPENSE',date=1600000002000)
+    old_transfer=dict(id=str(uuid.uuid4()),user_id=D,type='TRANSFER',amount_minor=3000,account='CASH',destination='BANK',category_id=None,description='Account transfer',occurred_at=1600000003000)
+    cmd('TRANSACTION',old_transfer['id'],'INSERT',old_transfer,D)
+    def funds(who,account='CASH'): return int(sql(f"select private.account_balance('{who}','{account}');"))
+    before=(funds(D),funds(D,'BANK'))
+    s=snap(D)
+    check(before==(94000,3000) and (funds(D),funds(D,'BANK'))==before,'compaction preserves income, expenses and both transfer accounts')
+    check(len(s['transactions'])==4 and all(t['summary_status']=='TRASHED' for t in s['transactions']),'all old personal record types enter 30-day monthly archive')
+    check(len(s['summaries'])==2 and sum(t['expense_minor'] for t in s['summaries'])==3000,'monthly rows consolidate transactions without counting transfers as expenses')
+    deadlines={t['id']:t['delete_after'] for t in s['transactions']}
+    check({t['id']:t['delete_after'] for t in snap(D)['transactions']}==deadlines,'monthly compaction retry does not extend retention')
+
+    undo_receipt=str(uuid.uuid4())
+    cmd('TRANSACTION',old_expense['id'],'UNDO',{},D,receipt=undo_receipt)
+    removed=next(t for t in snap(D)['trash'] if t['entity_id']==old_expense['id'])
+    check(removed['delete_after']-removed['trashed_at']==2592000000 and json.loads(removed['payload'])['amount_minor']==1000,'Undo keeps the complete original in 30-day recovery Trash')
+    check(sql(f"select count(*) from public.record_trash where user_id='{D}';",E)=='0','recovery Trash is owner isolated under direct RLS reads')
+    check('permission denied' in sql('select * from public.record_trash;',role='anon',fail=True),'anonymous recovery Trash access denied')
+    check('permission denied' in sql('delete from public.record_trash;',D,True),'clients cannot delete recovery originals directly')
+    cmd('TRANSACTION',old_expense['id'],'UNDO',{},D)
+    check(next(t for t in snap(D)['trash'] if t['entity_id']==old_expense['id'])['delete_after']==removed['delete_after'],'repeated Undo does not extend the recovery window')
+    check(bool(cmd('TRANSACTION',old_expense['id'],'RESTORE',{},E,True)),'another owner cannot restore a trashed record')
+    receipt=str(uuid.uuid4())
+    cmd('TRANSACTION',old_expense['id'],'RESTORE',{'amount_minor':1,'user_id':E},D,receipt=receipt)
+    cmd('TRANSACTION',old_expense['id'],'RESTORE',{},D,receipt=receipt)
+    cmd('TRANSACTION',old_expense['id'],'RESTORE',{},D)
+    s=snap(D)
+    check((funds(D),funds(D,'BANK'))==before and not s['trash'],'restoring an archived expense restores monthly history and balances exactly once')
+    check(sum(t['expense_minor'] for t in s['summaries'])==3000,'restored old expense contributes to its original month')
+    cmd('TRANSACTION',old_expense['id'],'UNDO',{},D,receipt=undo_receipt)
+    check((funds(D),funds(D,'BANK'))==before and not snap(D)['trash'],'lost-response retry of an old Undo cannot reverse a restored record again')
+    cmd('TRANSACTION',old_transfer['id'],'UNDO',{},D)
+    check((funds(D),funds(D,'BANK'))==(97000,0),'Undo of a compacted transfer reverses both monthly account totals')
+    cmd('TRANSACTION',old_transfer['id'],'RESTORE',{},D)
+    check((funds(D),funds(D,'BANK'))==before,'restore of a compacted transfer restores both accounts without expense inflation')
+    sql(f"update public.transactions set trashed_at=0,delete_after=2592000000 where user_id='{D}';")
+    s=snap(D)
+    check(not s['transactions'] and len(s['summaries'])==2 and (funds(D),funds(D,'BANK'))==before,'monthly detail purge reduces rows while retaining both account balances')
+    check(sum(t['expense_minor'] for t in s['summaries'])==3000,'expense history survives permanent original deletion')
+
+    expired=tx(100,D,kind='EXPENSE')
+    cmd('TRANSACTION',expired['id'],'UNDO',{},D)
+    sql(f"update public.record_trash set trashed_at=0,delete_after=2592000000 where user_id='{D}';")
+    check('expired' in cmd('TRANSACTION',expired['id'],'RESTORE',{},D,True),'expired recovery is rejected')
+    sql('select private.ledger_sweep();')
+    check(sql(f"select count(*) from public.record_trash where user_id='{D}';")=='0','scheduled cleanup purges expired recovery originals even when the owner has no transactions')
+    cmd('TRANSACTION',expired['id'],'INSERT',expired,D)
+    check(not snap(D)['transactions'],'stale inserts cannot resurrect an expired removed record')
+
+    private_loan=dict(id=str(uuid.uuid4()),kind='LEND',amount=1000,account='CASH',person='Recovery Friend',note='Original note',occurred_at='2026-10-10T06:00:00Z')
+    private_repaid=dict(private_loan,id=str(uuid.uuid4()),kind='RECEIVE_REPAYMENT',amount=400,occurred_at='2026-10-10T06:00:01Z')
+    cmd('PRIVATE_MOVEMENT',private_loan['id'],'INSERT',private_loan,D)
+    cmd('PRIVATE_MOVEMENT',private_repaid['id'],'INSERT',private_repaid,D)
+    before_private=funds(D)
+    cmd('PRIVATE_MOVEMENT',private_repaid['id'],'UNDO',{},D)
+    cmd('PRIVATE_MOVEMENT',private_loan['id'],'UNDO',{},D)
+    check('repayments' in cmd('PRIVATE_MOVEMENT',private_repaid['id'],'RESTORE',{},D,True),'restoring a private repayment requires the original debt')
+    cmd('PRIVATE_MOVEMENT',private_loan['id'],'RESTORE',{},D)
+    cmd('PRIVATE_MOVEMENT',private_repaid['id'],'RESTORE',{},D)
+    check(funds(D)==before_private and len(snap(D)['legacy_movements'])==2,'private debt and repayments restore original history and funds')
+
+    fid=str(uuid.uuid4())
+    cmd('FRIENDSHIP',fid,'PROPOSE',dict(id=fid,user_id=D,friend_id=E),D)
+    cmd('FRIENDSHIP',fid,'ACCEPT',{},E)
+    shared_id=str(uuid.uuid4())
+    shared=dict(id=shared_id,lender_id=D,borrower_id=E,principal_minor=1000,description='Recovery loan',proposed_by=D,lender_account='CASH',borrower_account='CASH')
+    cmd('LOAN',shared_id,'PROPOSE',shared,D)
+    cmd('LOAN',shared_id,'ACCEPT',{'account':'CASH'},E)
+    shared_balances=(funds(D),funds(E))
+    cmd('LOAN',shared_id,'UNDO',{},D)
+    check(bool(cmd('LOAN',shared_id,'RESTORE',{},E,True)),'borrower cannot restore the lender recovery copy')
+    cmd('LOAN',shared_id,'RESTORE',{},D)
+    cmd('LOAN',shared_id,'RESTORE',{},D)
+    check((funds(D),funds(E))==shared_balances,'shared loan recovery reapplies both parties balances once')
+    event_id=str(uuid.uuid4())
+    cmd('LOAN_EVENT',event_id,'RECORD',dict(id=event_id,loan_id=shared_id,type='REPAYMENT',amount_minor=500,proposed_by=D),D)
+    repaid_balances=(funds(D),funds(E))
+    cmd('LOAN_EVENT',event_id,'UNDO',{},D)
+    cmd('LOAN_EVENT',event_id,'RESTORE',{},D)
+    cmd('LOAN_EVENT',event_id,'RESTORE',{},D)
+    check((funds(D),funds(E))==repaid_balances,'shared repayment recovery reapplies borrower and lender balances once')
+    cmd('LOAN_EVENT',event_id,'UNDO',{},D)
+    tx(funds(E),E,kind='EXPENSE')
+    check('borrower' in cmd('LOAN_EVENT',event_id,'RESTORE',{},D,True),'shared repayment restoration checks current borrower funds')
+    check(any(t['entity_id']==event_id for t in snap(D)['trash']),'a failed restoration keeps the recovery original')
+    tx(500,E)
+    cmd('LOAN_EVENT',event_id,'RESTORE',{},D)
+
+    concurrent=tx(100,D,kind='EXPENSE')
+    cmd('TRANSACTION',concurrent['id'],'UNDO',{},D)
+    before_concurrent=funds(D)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda _:cmd('TRANSACTION',concurrent['id'],'RESTORE',{},D),range(2)))
+    check(funds(D)==before_concurrent-100,'concurrent restore requests cannot apply the same expense twice')
+    guarded=tx(250,D,kind='EXPENSE')
+    cmd('TRANSACTION',guarded['id'],'UNDO',{},D)
+    tx(funds(D),D,kind='EXPENSE')
+    receipt=str(uuid.uuid4())
+    check('Insufficient' in cmd('TRANSACTION',guarded['id'],'RESTORE',{},D,True,receipt),'expense restoration rejects insufficient current funds')
+    check(any(t['entity_id']==guarded['id'] for t in snap(D)['trash']),'insufficient funds do not discard the recovery copy')
+    tx(1000,D)
+    cmd('TRANSACTION',guarded['id'],'RESTORE',{},D,receipt=receipt)
+    check(not any(t['entity_id']==guarded['id'] for t in snap(D)['trash']),'failed restore receipt can succeed later after funds are available')
+    check('permission denied' in sql("select private.ledger_command_v4(gen_random_uuid(),'TRANSACTION',gen_random_uuid()::text,'UNDO','{}');",D,True),'clients cannot bypass recovery using the old command engine')
+    sql(f"""do $$ declare item uuid; begin
+     for i in 1..100 loop
+      item:=gen_random_uuid();
+      perform public.ledger_command(gen_random_uuid(),'TRANSACTION',item::text,'INSERT',jsonb_build_object(
+       'id',item,'user_id','{D}','type','EXPENSE','amount_minor',1,'account','CASH',
+       'category_id','{D}:other','description',repeat('Original detail ',12),'occurred_at',1579000000000));
+     end loop;
+    end $$;""",D)
+    detail_bytes=int(sql(f"select sum(pg_column_size(t)) from public.transactions t where user_id='{D}' and occurred_at=1579000000000;"))
+    s=snap(D)
+    summary=next(t for t in s['summaries'] if t['year']==2020 and t['month']==1)
+    bulk_ids=','.join("'"+t['id']+"'" for t in s['transactions'] if t['occurred_at']==1579000000000)
+    check(summary['transaction_count']==100 and summary['expense_minor']==100,'100 old expenses consolidate into one category/account monthly total')
+    sql(f"update public.transactions set trashed_at=0,delete_after=2592000000 where user_id='{D}' and occurred_at=1579000000000;")
+    s=snap(D)
+    remaining_bytes=int(sql(f"select pg_column_size(t) from public.monthly_summaries t where id='{summary['id']}';"))
+    marker_bytes=int(sql(f"select sum(pg_column_size(d)) from public.deletions d where user_id='{D}' and id in({bulk_ids});"))
+    check(not any(t['occurred_at']==1579000000000 for t in s['transactions']) and any(t['id']==summary['id'] and t['expense_minor']==100 for t in s['summaries']),'purging 100 original details keeps their expense history')
+    check(remaining_bytes+marker_bytes<detail_bytes,'monthly summary plus sync-marker row payload is smaller than original details')
     print(f'{checks} v1 checks passed')
 finally:
     subprocess.run(['dropdb','--if-exists',DB],check=True)

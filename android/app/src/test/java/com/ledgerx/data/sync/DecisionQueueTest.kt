@@ -24,10 +24,22 @@ class DecisionQueueTest {
     @Test fun connectionAndServerErrorsDoNotExposeSensitiveMessages() {
         val secret = "Authorization: Bearer secret-token"
         assertFalse(syncIssue(java.io.IOException(secret)).contains(secret))
+        assertFalse(syncIssue(kotlinx.serialization.SerializationException(secret)).contains(secret))
+        assertTrue(syncIssue(kotlinx.serialization.SerializationException(secret)).contains("cloud response"))
+        assertTrue(syncIssue(SyncSessionException()).contains("sign in again"))
         assertFalse(serverSyncIssue(400, secret).contains(secret))
         assertTrue(serverSyncIssue(400, "Repayment exceeds balance").contains("remaining loan balance"))
         assertTrue(serverSyncIssue(404, "missing").contains("migrations"))
         assertTrue(isTransientSyncError(java.io.IOException()))
         assertFalse(isTransientSyncError(IllegalArgumentException()))
+    }
+    @Test fun oldCloudDatabasesCannotReceiveDestructiveUndoOrRestoreCommands() {
+        assertThrows(RecoveryUnavailableException::class.java) { requireRecoverySupport("UNDO", false) }
+        assertThrows(RecoveryUnavailableException::class.java) { requireRecoverySupport("RESTORE", false) }
+        requireRecoverySupport("INSERT", false)
+        requireRecoverySupport("UNDO", true)
+        requireRecoverySupport("RESTORE", true)
+        assertTrue(syncIssue(RecoveryUnavailableException()).contains("have not been removed"))
+        assertFalse(isTransientSyncError(RecoveryUnavailableException()))
     }
 }

@@ -73,4 +73,20 @@ class SupabaseLedgerTest {
         assertEquals(101L, response.movements.single().model().amount)
         assertEquals(java.time.Instant.parse("2026-10-10T06:00:00Z").toEpochMilli(), response.movements.single().model().occurredAt)
     }
+
+    @Test fun `cloud timestamps accept UTC offsets and PostgreSQL fractional seconds`() {
+        val utc = java.time.Instant.parse("2026-10-10T06:00:00Z").toEpochMilli()
+        val timestamps = mapOf(
+            "2026-10-10T06:00:00Z" to utc,
+            "2026-10-10T06:00:00+00:00" to utc,
+            "2026-10-10T12:00:00+06:00" to utc,
+            "2026-10-10T02:00:00-04:00" to utc,
+            "2026-10-10T06:00:00.123456+00:00" to utc + 123,
+            "2026-10-10T12:00:00.123456789+06:00" to utc + 123
+        )
+        timestamps.forEach { (timestamp, expected) ->
+            val movement = CloudMovement("record", "BORROW", 100, "CASH", person = "Person", occurredAt = timestamp)
+            assertEquals(timestamp, expected, movement.model().occurredAt)
+        }
+    }
 }
